@@ -9,6 +9,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -2431,6 +2432,170 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	assert.Nil(t, snapshotData)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	assert.Contains(t, err.Error(), "invalid manifest path for segment 2004")
+}
+
+func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
+	ctx := context.Background()
+	handler := &ServerHandler{
+		s: &Server{
+			broker:      broker.NewCoordinatorBroker(meta.NewMockMixCoord()),
+			meta:        &meta.Meta{},
+			domainMetas: domainMetas{indexMeta: &index.IndexMeta{}},
+		},
+	}
+	seedCollections(handler.s, &meta.CollectionInfo{
+		ID:                 200,
+		Schema:             meta.NewTestSchema(),
+		ShardsNum:          1,
+		ConsistencyLevel:   commonpb.ConsistencyLevel_Strong,
+		VChannelNames:      []string{"ch-1"},
+		Partitions:         []int64{10},
+		PartitionIDsByName: map[string]int64{"_default": 10},
+	})
+
+	mockIndexes := mockey.Mock((*index.IndexMeta).GetIndexesForCollection).To(func(_ *index.IndexMeta, _ UniqueID, _ string) []*model.Index {
+		return nil
+	}).Build()
+	defer mockIndexes.UnPatch()
+
+	mockSegIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexTasks).To(func(_ *index.IndexMeta, _, _ int64) map[int64]*model.SegmentIndex {
+		return map[int64]*model.SegmentIndex{}
+	}).Build()
+	defer mockSegIndexes.UnPatch()
+
+	manifestPath := packed.MarshalManifestPath("files/insert_log/200/10/3001", 2)
+	srcStats := &datapb.Statistics{
+		InsertBinlogSize:   256 * 1024 * 1024,
+		StatsBinlogSize:    8192,
+		DeltaBinlogSize:    1024,
+		DeleteNumRows:      10,
+		InsertBinlogCount:  2,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{10, 20, 30, 40, 50},
+		TimestampFrom:      10,
+		TimestampTo:        50,
+		DeltaTimestampFrom: 60,
+		DeltaTimestampTo:   70,
+		NullCounts:         map[int64]int64{101: 3},
+		LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 256 * 1024 * 1024}},
+		},
+		Formats:            []string{"parquet"},
+		ValidElementCounts: map[int64]int64{102: 50},
+	}
+
+	v3WithStats := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3001,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      10000,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   manifestPath,
+		Stats:          proto.Clone(srcStats).(*datapb.Statistics),
+	})
+	v3ZeroStats := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3002,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      500,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3002", 2),
+	})
+	v3BinlogDerived := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3003,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      100,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3003", 2),
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: 0,
+			Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100, MemorySize: 4096}},
+		}},
+	})
+
+	v3PartialBinlogs := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3004,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      1000,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3004", 2),
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: 999,
+			Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100, MemorySize: 512}},
+		}},
+		Stats: &datapb.Statistics{},
+	})
+
+	mockCandidates := mockey.Mock((*meta.Meta).SnapshotCandidateSegments).To(func(_ *meta.Meta, _ int64) []*meta.SegmentInfo {
+		return []*meta.SegmentInfo{v3WithStats, v3ZeroStats, v3BinlogDerived, v3PartialBinlogs}
+	}).Build()
+	defer mockCandidates.UnPatch()
+
+	mockCompactDelta := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).To(func(_ *ServerHandler, _ context.Context, segID UniqueID) ([]*datapb.FieldBinlog, error) {
+		if segID == 3001 {
+			return []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{
+					LogPath:       "files/delta_log/200/10/3000/99",
+					EntriesNum:    5,
+					MemorySize:    512,
+					TimestampFrom: 55,
+					TimestampTo:   95,
+				}},
+			}}, nil
+		}
+		return nil, nil
+	}).Build()
+	defer mockCompactDelta.UnPatch()
+
+	positions := []*msgpb.MsgPosition{{ChannelName: "ch-1", Timestamp: 1000, MsgID: []byte{1}}}
+	snap, err := handler.GenSnapshot(ctx, 200, positions)
+	require.NoError(t, err)
+	require.Len(t, snap.Segments, 4)
+
+	// 3001: full insert/resource stats preserved + compactTo delta incrementally merged without double-counting.
+	got3001 := snap.Segments[0].GetStats()
+	require.NotNil(t, got3001)
+	assert.Equal(t, int64(256*1024*1024), got3001.GetInsertBinlogSize())
+	assert.Equal(t, int64(8192), got3001.GetStatsBinlogSize())
+	assert.Equal(t, int64(1024+512), got3001.GetDeltaBinlogSize())
+	assert.Equal(t, int64(10+5), got3001.GetDeleteNumRows())
+	assert.Equal(t, int64(2), got3001.GetDeltaBinlogCount())
+	assert.Equal(t, uint64(55), got3001.GetDeltaTimestampFrom())
+	assert.Equal(t, uint64(95), got3001.GetDeltaTimestampTo())
+	assert.Equal(t, []string{"parquet"}, got3001.GetFormats())
+	assert.Len(t, got3001.GetLoadResource().GetColumnGroups(), 1)
+
+	// 3002: nonempty non-L0 V3 with zero insert size emits nil Stats (not misleading zero stats).
+	assert.Nil(t, snap.Segments[1].GetStats())
+
+	// 3003: zeroed Stats with full-coverage Binlogs recovers insert size from Binlogs.
+	require.NotNil(t, snap.Segments[2].GetStats())
+	assert.Equal(t, int64(4096), snap.Segments[2].GetStats().GetInsertBinlogSize())
+
+	// 3004: partial V3 Binlogs must NOT be frozen as authoritative Stats.
+	assert.Nil(t, snap.Segments[3].GetStats())
 }
 
 func TestGenSnapshotDependencyErrors(t *testing.T) {

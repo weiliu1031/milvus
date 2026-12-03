@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
@@ -649,9 +650,16 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			mlog.Uint64("snapshotTs", snapshotTs))
 	}
 
-	segmentInfos := lo.Map(segments, func(segment *meta.SegmentInfo, _ int) *datapb.SegmentInfo {
-		return proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
-	})
+	segmentInfos := make([]*datapb.SegmentInfo, len(segments))
+	for i, segment := range segments {
+		cloned := proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
+		if cloned.Stats == nil {
+			if derived := segment.EnsureStats(); derived != nil {
+				cloned.Stats = proto.Clone(derived).(*datapb.Statistics)
+			}
+		}
+		segmentInfos[i] = cloned
+	}
 
 	err = binlog.DecompressMultiBinLogs(segmentInfos)
 	if err != nil {
@@ -663,7 +671,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	// get delta logs from compactTo segments
-	lo.ForEach(segmentInfos, func(segInfo *datapb.SegmentInfo, _ int) {
+	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
@@ -671,10 +679,13 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				mlog.Uint64("snapshotTs", snapshotTs),
 				mlog.FieldSegmentID(segInfo.GetID()),
 				mlog.Err(err))
-			return
+			continue
 		}
-		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
-	})
+		if len(deltalogs) > 0 {
+			segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
+			copysegment.MergeRestoreDeltaStats(segInfo.Stats, deltalogs)
+		}
+	}
 
 	var manifestBuildIDs []int64
 	segDescList := make([]*datapb.SegmentDescription, 0, len(segmentInfos))
@@ -698,6 +709,14 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		if !collInfo.IsExternal() {
 			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
 		}
+		stats := segInfo.GetStats()
+		if copysegment.RequiresRestoreInsertStats(segInfo.GetStorageVersion(), segInfo.GetLevel(), segInfo.GetNumOfRows()) &&
+			stats.GetInsertBinlogSize() <= 0 {
+			stats = nil
+		}
+		if stats != nil {
+			stats.FieldLogicalSizes = nil
+		}
 		segDescList = append(segDescList, &datapb.SegmentDescription{
 			SegmentId:         segInfo.GetID(),
 			SegmentLevel:      segInfo.GetLevel(),
@@ -719,6 +738,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 			ManifestPath:      segInfo.GetManifestPath(),
 			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
 			FieldLogicalSizes: fieldSizes,
+			Stats:             stats,
 		})
 	}
 

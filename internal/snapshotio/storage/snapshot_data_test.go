@@ -1535,6 +1535,29 @@ func TestSnapshotFingerprintIsDeterministicAndContentSensitive(t *testing.T) {
 	assert.NotEqual(t, leftFingerprint, changedFingerprint)
 }
 
+func TestSnapshotFingerprintIgnoresSegmentStats(t *testing.T) {
+	withoutStats := createTestSnapshotData()
+	withoutStats.Segments[0].Stats = nil
+
+	withStats := createTestSnapshotData()
+	withStats.Segments[0].Stats = &datapb.Statistics{
+		InsertBinlogSize: 64 * 1024 * 1024,
+		StatsBinlogSize:  4096,
+	}
+
+	fpWithoutStats, err := snapshotstorage.SnapshotFingerprint(withoutStats)
+	require.NoError(t, err)
+	fpWithStats, err := snapshotstorage.SnapshotFingerprint(withStats)
+	require.NoError(t, err)
+	assert.Equal(t, fpWithoutStats, fpWithStats)
+
+	// Underlying content changes still change the fingerprint.
+	withStats.Segments[0].NumOfRows++
+	fpChanged, err := snapshotstorage.SnapshotFingerprint(withStats)
+	require.NoError(t, err)
+	assert.NotEqual(t, fpWithoutStats, fpChanged)
+}
+
 func TestRewriteSnapshotWithMapping_RemovesSourcePins(t *testing.T) {
 	snapshot := createTestSnapshotData()
 	snapshot.SnapshotInfo.PinIds = []int64{9001}

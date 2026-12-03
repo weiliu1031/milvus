@@ -1371,6 +1371,19 @@ func copySegmentResultInstalled(segment *meta.SegmentInfo) bool {
 	return segment != nil && segment.GetState() == commonpb.SegmentState_Flushed
 }
 
+func hasPreservableV3Stats(current *meta.SegmentInfo, result *datapb.CopySegmentResult) bool {
+	if current.GetStorageVersion() < storage.StorageV3 {
+		return false
+	}
+	stats := current.GetStats()
+	if stats.GetInsertBinlogSize() > 0 {
+		return true
+	}
+	return current.GetLevel() == datapb.SegmentLevel_L0 &&
+		len(result.GetDeltalogs()) == 0 &&
+		hasDeltaStats(stats)
+}
+
 func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentResult, task CopySegmentTask,
 	copyMeta CopySegmentMeta, mt *meta.Meta, indexMeta *index.IndexMeta, publishedBuilds map[int64]int64, staging bool,
 ) error {
@@ -1398,6 +1411,40 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 	if job := copyMeta.GetJob(ctx, task.GetJobId()); job != nil && job.(*Job).GetCreatesCollection() {
 		op3 = meta.UpdateIsImporting(result.GetSegmentId(), true)
 	}
+	var fallbackSchema *schemapb.CollectionSchema
+	if mt.MetaStore != nil {
+		if coll := mt.GetCollection(segment.GetCollectionID()); coll != nil {
+			fallbackSchema = coll.Schema
+		}
+	}
+	opBinlogs := func(pack *meta.UpdateSegmentPack) bool {
+		current := pack.Peek(result.GetSegmentId())
+		var preserved *datapb.Statistics
+		if hasPreservableV3Stats(current, result) {
+			preserved = clonePortableStats(current.GetStats())
+		}
+		changed := op1(pack)
+		seg := pack.Get(result.GetSegmentId())
+		if seg == nil {
+			return changed
+		}
+		if preserved != nil {
+			seg.Stats = preserved
+			return true
+		}
+		if RequiresRestoreInsertStats(seg.GetStorageVersion(), seg.GetLevel(), seg.GetNumOfRows()) &&
+			len(result.GetBinlogs()) == 0 &&
+			seg.GetStats().GetInsertBinlogSize() <= 0 {
+			if est := estimateRestoreInsertSize(fallbackSchema, seg.GetNumOfRows()); est > 0 {
+				if seg.Stats == nil {
+					seg.Stats = &datapb.Statistics{}
+				}
+				seg.Stats.InsertBinlogSize = est
+				return true
+			}
+		}
+		return changed
+	}
 	operators := []meta.UpdateOperator{func(pack *meta.UpdateSegmentPack) bool {
 		// Recheck under the segment writer lock: segment retirement and external manifest
 		// adoption can bypass the manifest lock while indexes are installed.
@@ -1409,7 +1456,7 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 			return pack.Fail(meta.StaleSegmentManifestError(result.GetSegmentId(), segment.GetManifestPath(), current.GetManifestPath()))
 		}
 		return false
-	}, op1, op2, op3}
+	}, opBinlogs, op2, op3}
 	// A copy target is a freshly created, exclusively owned segment and the
 	// worker returns a complete manifest pointer - including the copied
 	// index entries, which it re-derives rather than inheriting from the

@@ -82,7 +82,23 @@ func SnapshotFingerprint(snapshot *SnapshotData) (string, error) {
 		writeFingerprintUint64(hasher, uint64(buildID))
 	}
 
-	if err := writeFingerprintProtoSet(hasher, snapshot.Segments); err != nil {
+	// Statistics are derived sizing metadata and do not change the underlying
+	// segment data files; excluding them keeps fingerprints stable across upgrades.
+	segments := make([]*datapb.SegmentDescription, len(snapshot.Segments))
+	for i, seg := range snapshot.Segments {
+		if seg == nil {
+			continue
+		}
+		if seg.GetStats() == nil {
+			segments[i] = seg
+			continue
+		}
+		cloned := proto.Clone(seg).(*datapb.SegmentDescription)
+		cloned.Stats = nil
+		segments[i] = cloned
+	}
+
+	if err := writeFingerprintProtoSet(hasher, segments); err != nil {
 		return "", merr.Wrap(err, "failed to fingerprint snapshot segments")
 	}
 	if err := writeFingerprintProtoSet(hasher, snapshot.Indexes); err != nil {

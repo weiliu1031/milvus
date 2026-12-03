@@ -28,8 +28,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -472,6 +474,7 @@ func (m *SnapshotExportManager) executeSnapshotExport(
 	if err != nil {
 		return err
 	}
+	exportSnapshot := enrichSnapshotStatsForExport(operationCtx, snapshot, m.snapshotManager.meta)
 	plan, err := buildSnapshotExportPlan(
 		operationCtx,
 		m.snapshotManager.snapshotMeta.chunkManager,
@@ -536,7 +539,7 @@ func (m *SnapshotExportManager) executeSnapshotExport(
 	totalBytes, err := prepareSnapshotExportPlanWithSize(
 		operationCtx,
 		resolved.ForeignCM,
-		snapshot,
+		exportSnapshot,
 		plan,
 	)
 	if err != nil {
@@ -975,4 +978,29 @@ func snapshotExportSecretValues(externalSpec string) []string {
 		}
 	}
 	return values
+}
+
+func enrichSnapshotStatsForExport(
+	ctx context.Context,
+	snapshot *snapshotstorage.SnapshotData,
+	mt *meta.Meta,
+) *snapshotstorage.SnapshotData {
+	if snapshot == nil || len(snapshot.Segments) == 0 {
+		return snapshot
+	}
+	cloned := *snapshot
+	cloned.Segments = make([]*datapb.SegmentDescription, len(snapshot.Segments))
+	for i, seg := range snapshot.Segments {
+		if seg == nil {
+			continue
+		}
+		segCopy := proto.Clone(seg).(*datapb.SegmentDescription)
+		var localSource *meta.SegmentInfo
+		if mt != nil && mt.Segments != nil {
+			localSource = mt.GetSegment(ctx, seg.GetSegmentId())
+		}
+		segCopy.Stats = copysegment.ResolveAuthoritativeSegmentStats(seg, localSource)
+		cloned.Segments[i] = segCopy
+	}
+	return &cloned
 }

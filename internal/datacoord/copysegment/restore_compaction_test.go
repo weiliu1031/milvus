@@ -19,9 +19,11 @@ package copysegment
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -31,6 +33,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
@@ -38,6 +42,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -281,7 +286,7 @@ func TestRestoreSegmentRetainsEffectiveInsertTime(t *testing.T) {
 	require.NoError(t, err)
 	decoded := &datapb.SegmentDescription{}
 	require.NoError(t, proto.Unmarshal(data, decoded))
-	target := RestoredSegmentInfo(decoded, 20, 30, 40, "target", 500)
+	target := RestoredSegmentInfo(decoded, 20, 30, 40, "target", 500, decoded.GetStats())
 	require.EqualValues(t, 300, meta.SegmentEffectiveTs(target.SegmentInfo))
 	require.EqualValues(t, 300, target.GetCommitTimestamp())
 	require.EqualValues(t, 100, target.GetStartPosition().GetTimestamp())
@@ -376,4 +381,272 @@ func TestLoadCopySnapshotPreservesLegacyFingerprintAfterRestart(t *testing.T) {
 			require.ErrorContains(t, err, "external snapshot changed after restore job creation")
 		})
 	}
+}
+
+func TestResolveRestoreSegmentStats(t *testing.T) {
+	// Schema row size: Int64 (8B) + FloatVector dim=128 (512B) = 520 B/row.
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_coll",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	t.Run("authoritative snapshot Stats win", func(t *testing.T) {
+		src := &datapb.SegmentDescription{
+			SegmentId: 1, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 100,
+			Stats: &datapb.Statistics{InsertBinlogSize: 12345, DeleteNumRows: 3},
+		}
+		got := ResolveRestoreSegmentStats(src, nil, schema)
+		assert.Equal(t, int64(12345), got.GetInsertBinlogSize())
+		assert.Equal(t, int64(3), got.GetDeleteNumRows())
+
+		v2Src := &datapb.SegmentDescription{
+			SegmentId: 2, StorageVersion: storage.StorageV2, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 10,
+			Stats: &datapb.Statistics{InsertBinlogSize: 55},
+		}
+		got = ResolveRestoreSegmentStats(v2Src, nil, schema)
+		assert.Equal(t, int64(55), got.GetInsertBinlogSize())
+	})
+
+	t.Run("same-cluster local meta exact revision backfills L1 and manifest-backed V3 L0", func(t *testing.T) {
+		manifest := packed.MarshalManifestPath("files/insert_log/1/10/500", 4)
+		src := &datapb.SegmentDescription{
+			SegmentId: 500, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 1000,
+			ManifestPath: manifest,
+			Stats:        &datapb.Statistics{InsertBinlogSize: 0},
+		}
+		local := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 500, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1, NumOfRows: 1000,
+			ManifestPath: manifest,
+			Stats: &datapb.Statistics{
+				InsertBinlogSize: 910 << 20,
+				DeltaBinlogSize:  4096,
+				DeleteNumRows:    102,
+				DeltaBinlogCount: 3,
+			},
+		})
+		got := ResolveRestoreSegmentStats(src, local, schema)
+		assert.Equal(t, int64(910<<20), got.GetInsertBinlogSize())
+		assert.Equal(t, int64(102), got.GetDeleteNumRows())
+		assert.Equal(t, int64(4096), got.GetDeltaBinlogSize())
+
+		// Different manifest revision skips local meta and falls back to schema estimate (520 * 1000).
+		localDifferentRev := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 500, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1, NumOfRows: 1000,
+			ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/500", 99),
+			Stats:        &datapb.Statistics{InsertBinlogSize: 910 << 20},
+		})
+		got = ResolveRestoreSegmentStats(src, localDifferentRev, schema)
+		assert.Equal(t, int64(520_000), got.GetInsertBinlogSize())
+		assert.Nil(t, ResolveAuthoritativeSegmentStats(src, localDifferentRev))
+
+		// Manifest-backed V3 L0 backfills delta stats from same-revision local meta.
+		l0Manifest := packed.MarshalManifestPath("files/insert_log/1/-1/701", 2)
+		l0Local := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 701, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L0,
+			ManifestPath: l0Manifest,
+			Stats:        &datapb.Statistics{DeltaBinlogSize: 4096, DeleteNumRows: 33, DeltaBinlogCount: 1},
+		})
+		got = ResolveRestoreSegmentStats(&datapb.SegmentDescription{
+			SegmentId: 701, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L0,
+			ManifestPath: l0Manifest,
+		}, l0Local, schema)
+		require.NotNil(t, got)
+		assert.Equal(t, int64(4096), got.GetDeltaBinlogSize())
+		assert.Equal(t, int64(33), got.GetDeleteNumRows())
+	})
+
+	t.Run("legacy manifest-only V3 falls back to schema estimate and preserves non-insert binlogs", func(t *testing.T) {
+		src := &datapb.SegmentDescription{
+			SegmentId: 700, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 2000,
+			Statslogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 128}}}},
+			Deltalogs: []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 4, MemorySize: 64}}}},
+		}
+		got := ResolveRestoreSegmentStats(src, nil, schema)
+		// 520 B/row * 2,000 rows = 1,040,000 bytes.
+		assert.Equal(t, int64(1_040_000), got.GetInsertBinlogSize())
+		assert.Equal(t, int64(128), got.GetStatsBinlogSize())
+		assert.Equal(t, int64(64), got.GetDeltaBinlogSize())
+		assert.Equal(t, int64(4), got.GetDeleteNumRows())
+
+		// Nil schema or non-V3 / L0 returns nil without failing restore.
+		assert.Nil(t, ResolveRestoreSegmentStats(src, nil, nil))
+		assert.Nil(t, ResolveRestoreSegmentStats(&datapb.SegmentDescription{
+			SegmentId: 701, StorageVersion: storage.StorageV3, SegmentLevel: datapb.SegmentLevel_L0, NumOfRows: 0,
+		}, nil, schema))
+		assert.Nil(t, ResolveRestoreSegmentStats(&datapb.SegmentDescription{
+			SegmentId: 702, StorageVersion: storage.StorageV2, SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 100,
+		}, nil, schema))
+
+		assert.Equal(t, int64(0), estimateRestoreInsertSize(nil, 10))
+		assert.Equal(t, int64(0), estimateRestoreInsertSize(schema, 0))
+		assert.Equal(t, int64(0), estimateRestoreInsertSize(&schemapb.CollectionSchema{}, 10))
+		assert.Equal(t, int64(math.MaxInt64), estimateRestoreInsertSize(schema, math.MaxInt64))
+	})
+}
+
+func TestRegisterRestoreSegmentsPreservesAndReconstructsV3Stats(t *testing.T) {
+	mockey.PatchConvey("registerRestoreSegments resolves stats from snapshot, local meta, and schema", t, func() {
+		paramtable.Init()
+		ctx := t.Context()
+		// Schema row size: Int64 (8B) + FloatVector dim=64 (256B) = 264 B/row.
+		schema := &schemapb.CollectionSchema{
+			Name: "coll",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{
+					FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "64"}},
+				},
+			},
+		}
+		catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		store := metacache.NewMetaStore(catalog)
+		mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
+		manifest := packed.MarshalManifestPath("files/insert_log/1/10/11", 2)
+		mt.Segments.SetSegment(11, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 11, CollectionID: 1, PartitionID: 10, StorageVersion: storage.StorageV3,
+			Level: datapb.SegmentLevel_L1, NumOfRows: 1000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{InsertBinlogSize: 320 << 20},
+		}))
+
+		snapshot := &snapshotstorage.SnapshotData{
+			Collection: &datapb.CollectionDescription{Schema: schema},
+			Segments: []*datapb.SegmentDescription{
+				{
+					SegmentId: 10, ChannelName: "src-ch", StorageVersion: storage.StorageV3,
+					SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 1000,
+					Stats: &datapb.Statistics{InsertBinlogSize: 256 << 20},
+				},
+				{
+					SegmentId: 11, ChannelName: "src-ch", StorageVersion: storage.StorageV3,
+					SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 1000, ManifestPath: manifest,
+				},
+				{
+					SegmentId: 12, ChannelName: "src-ch", StorageVersion: storage.StorageV3,
+					SegmentLevel: datapb.SegmentLevel_L1, NumOfRows: 500,
+				},
+			},
+		}
+		mockey.Mock(loadCopySnapshot).Return(snapshot, nil).Build()
+
+		job := NewTestCopyJob(200, datapb.CopySegmentJobState_CopySegmentJobPending).(*Job)
+		job.CollectionId = 2
+		job.ChannelMapping = map[string]string{"src-ch": "dst-ch"}
+		job.IdMappings = []*datapb.CopySegmentIDMapping{
+			{SourceSegmentId: 10, TargetSegmentId: 2010, PartitionId: 20},
+			{SourceSegmentId: 11, TargetSegmentId: 2011, PartitionId: 20},
+			{SourceSegmentId: 12, TargetSegmentId: 2012, PartitionId: 20},
+		}
+		checker := &Checker{Ctx: ctx, Meta: mt}
+		require.NoError(t, checker.registerRestoreSegments(job))
+		assert.Equal(t, int64(256<<20), mt.GetSegment(ctx, 2010).GetStats().GetInsertBinlogSize())
+		assert.Equal(t, int64(320<<20), mt.GetSegment(ctx, 2011).GetStats().GetInsertBinlogSize())
+		// 264 B/row * 500 rows = 132,000 bytes.
+		assert.Equal(t, int64(132_000), mt.GetSegment(ctx, 2012).GetStats().GetInsertBinlogSize())
+	})
+}
+
+func TestRestoredV3SegmentsCompactionPlanningMatchesSource(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	schema := &schemapb.CollectionSchema{
+		Name: "compaction_v3",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	const segBytes = int64(400 << 20) // 400 MiB each
+	const segRows = int64(800000)
+	const maxPackSize = int64(640 << 20) // 640 MiB target compaction limit
+
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	store := metacache.NewMetaStore(catalog)
+	mt := &meta.Meta{Ctx: ctx, Catalog: catalog, MetaStore: store, Segments: meta.NewSegmentsInfo(store)}
+	mt.AddCollection(&meta.CollectionInfo{ID: 200, Schema: schema})
+	copyMeta, err := NewCopySegmentMeta(ctx, catalog, mt, nil, nil, nil)
+	require.NoError(t, err)
+	job := NewTestCopyJob(300, datapb.CopySegmentJobState_CopySegmentJobExecuting).(*Job)
+	job.CollectionId = 200
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+	im := index.CreateTestIndexMeta(t, 200, nil, catalog)
+
+	sourceSegs := make([]*meta.SegmentInfo, 0, 4)
+	restoredSegs := make([]*meta.SegmentInfo, 0, 4)
+	brokenZeroSegs := make([]*meta.SegmentInfo, 0, 4)
+
+	for i := int64(1); i <= 4; i++ {
+		srcStats := &datapb.Statistics{
+			InsertBinlogSize:  segBytes,
+			StatsBinlogSize:   1 << 20,
+			InsertBinlogCount: 2,
+		}
+		srcInfo := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 100 + i, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+			NumOfRows: segRows, State: commonpb.SegmentState_Flushed,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+			Stats: srcStats,
+		})
+		sourceSegs = append(sourceSegs, srcInfo)
+
+		// Snapshot description mimics exported V3 snapshot (empty Binlogs, preserved Stats).
+		desc := &datapb.SegmentDescription{
+			SegmentId: 100 + i, PartitionId: 10, ChannelName: "ch1",
+			NumOfRows: segRows, SegmentLevel: datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath(fmt.Sprintf("files/insert_log/100/10/%d", 100+i), 1),
+			Stats:          proto.Clone(srcStats).(*datapb.Statistics),
+		}
+		resolved := ResolveRestoreSegmentStats(desc, nil, schema)
+		targetID := 2000 + i
+		targetSeg := RestoredSegmentInfo(desc, 200, 20, targetID, "ch1", 0, resolved)
+		require.NoError(t, mt.AddSegment(ctx, targetSeg))
+
+		task := CreateTestCopyTask(200, targetID).(*Task)
+		task.Task.Load().TaskId = 1000 + i
+		task.Task.Load().JobId = 300
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+		result := &datapb.CopySegmentResult{
+			SegmentId:    targetID,
+			ImportedRows: segRows,
+			ManifestPath: packed.MarshalManifestPath(fmt.Sprintf("files/insert_log/200/20/%d", targetID), 1),
+		}
+		require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil, false))
+		installed := mt.GetSegment(ctx, targetID)
+		require.NotNil(t, installed)
+		assert.Equal(t, srcInfo.GetSegmentSize(), installed.GetSegmentSize())
+		assert.Equal(t, srcInfo.GetResidualSegmentSize(), installed.GetResidualSegmentSize())
+		restoredSegs = append(restoredSegs, installed)
+
+		// Contrast against the buggy pre-fix state where Stats.InsertBinlogSize was zeroed.
+		brokenZeroSegs = append(brokenZeroSegs, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 3000 + i, CollectionID: 200, PartitionID: 20, InsertChannel: "ch1",
+			NumOfRows: segRows, State: commonpb.SegmentState_Flushed,
+			Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+		}))
+	}
+
+	// Pre-fix 0-byte segments get erroneously collapsed into a single 4-segment compaction plan.
+	brokenPacker := view.NewSegmentPacker("broken", brokenZeroSegs, nil)
+	brokenPacked, _ := brokenPacker.Pack(maxPackSize, maxPackSize, 2, 10)
+	require.Len(t, brokenPacked, 4, "zero-sized V3 segments reproduce the over-packing bug")
+
+	// Source and restored segments both refuse to pack >=2 400 MiB segments into a 640 MiB plan.
+	sourcePacker := view.NewSegmentPacker("source", sourceSegs, nil)
+	sourcePacked, _ := sourcePacker.Pack(maxPackSize, maxPackSize, 2, 10)
+	assert.Empty(t, sourcePacked)
+
+	restoredPacker := view.NewSegmentPacker("restored", restoredSegs, nil)
+	restoredPacked, _ := restoredPacker.Pack(maxPackSize, maxPackSize, 2, 10)
+	assert.Empty(t, restoredPacked)
 }

@@ -1651,6 +1651,7 @@ func (sm *Manager) createRestoreJob(
 	// External restore reads source metadata from object storage; source
 	// segments do not exist in the target cluster's DataCoord meta.
 	validSegments := make([]*datapb.SegmentDescription, 0, len(snapshotData.Segments))
+	localSources := make(map[int64]*meta.SegmentInfo, len(snapshotData.Segments))
 	for _, segDesc := range snapshotData.Segments {
 		sourceSegmentID := segDesc.GetSegmentId()
 		if !external && !createsCollection {
@@ -1660,8 +1661,14 @@ func (sm *Manager) createRestoreJob(
 					mlog.Int64("sourceSegmentID", sourceSegmentID))
 				continue
 			}
+			localSources[sourceSegmentID] = segInfo
 		}
 		validSegments = append(validSegments, segDesc)
+	}
+
+	var sourceSchema *schemapb.CollectionSchema
+	if snapshotData.Collection != nil {
+		sourceSchema = snapshotData.Collection.GetSchema()
 	}
 
 	// The callback allocates IDs once and persists them in the Job before any
@@ -1716,7 +1723,16 @@ func (sm *Manager) createRestoreJob(
 		}
 
 		if !createsCollection {
-			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(segDesc, targetCollection, targetPartitionID, targetSegmentID, targetChannelName, starts[targetChannelName])
+			resolvedStats := copysegment.ResolveRestoreSegmentStats(segDesc, localSources[sourceSegmentID], sourceSchema)
+			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(
+				segDesc,
+				targetCollection,
+				targetPartitionID,
+				targetSegmentID,
+				targetChannelName,
+				starts[targetChannelName],
+				resolvedStats,
+			)
 		}
 	}
 
